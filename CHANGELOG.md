@@ -11,6 +11,9 @@ All notable changes to `win-cua-guard` are documented in this file.
 - **Preflight CLI & MCP Tool**: Added `win-cua preflight-send` and MCP tool `preflight_send_guard` plus optional idempotency parameters on `guarded_click`, `guarded_type_text`, and `guarded_hotkey`.
 - **Cross-Platform Unit Tests**: Added Linux-runnable unit tests with mocked Win32/UIA surfaces covering idempotency, single-attachment guards, and modal-dialog policies.
 
+### Fixed
+- Query Win32 WindowStation/Desktop names in `get_desktop_environment()` via stdlib `ctypes` (`GetUserObjectInformationW`) instead of eagerly importing `pyautogui`/`pywin32`, allowing `--synthetic-selftest` and offline inspection to work in minimal Windows environments.
+
 ## [0.1.0] - 2026-11-16
 
 ### Added

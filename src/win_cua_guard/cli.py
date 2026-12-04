@@ -70,26 +70,64 @@ def _pil():
     return Image, ImageDraw, ImageFont, ImageGrab
 
 
+def _win32_user_object_name(handle: Any) -> str:
+    """Query Win32 WindowStation/Desktop UOI_NAME via stdlib ctypes (no pywin32/pyautogui needed)."""
+    if not handle:
+        return "unknown"
+    import ctypes.wintypes as wintypes
+
+    UOI_NAME = 2
+    user32 = ctypes.windll.user32
+    user32.GetUserObjectInformationW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    user32.GetUserObjectInformationW.restype = wintypes.BOOL
+    buf = ctypes.create_unicode_buffer(256)
+    needed = wintypes.DWORD(0)
+    ok = user32.GetUserObjectInformationW(
+        ctypes.c_void_p(handle),
+        UOI_NAME,
+        buf,
+        ctypes.sizeof(buf),
+        ctypes.byref(needed),
+    )
+    if ok and buf.value:
+        return str(buf.value)
+    return "unknown"
+
+
 def get_desktop_environment() -> dict[str, Any]:
-    """Inspect current Win32 WindowStation and Desktop names."""
+    """Inspect current Win32 WindowStation and Desktop names via stdlib ctypes."""
     if os.name != "nt":
         return {
             "window_station": "non-windows",
             "desktop": "non-windows",
             "is_isolated_sandbox_desktop": True,
         }
-    _, _, win32con, _, _, win32service = _win32()
+    import ctypes.wintypes as wintypes
+
     winsta_name = "unknown"
     desktop_name = "unknown"
     try:
-        ws = win32service.GetProcessWindowStation()
-        winsta_name = str(win32service.GetUserObjectInformation(ws, win32con.UOI_NAME))
+        user32 = ctypes.windll.user32
+        user32.GetProcessWindowStation.restype = ctypes.c_void_p
+        ws = user32.GetProcessWindowStation()
+        winsta_name = _win32_user_object_name(ws)
     except Exception:
         pass
     try:
-        tid = ctypes.windll.kernel32.GetCurrentThreadId()
-        dt = ctypes.windll.user32.GetThreadDesktop(tid)
-        desktop_name = str(win32service.GetUserObjectInformation(dt, win32con.UOI_NAME))
+        kernel32 = ctypes.windll.kernel32
+        user32 = ctypes.windll.user32
+        kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+        user32.GetThreadDesktop.argtypes = [wintypes.DWORD]
+        user32.GetThreadDesktop.restype = ctypes.c_void_p
+        tid = kernel32.GetCurrentThreadId()
+        dt = user32.GetThreadDesktop(tid)
+        desktop_name = _win32_user_object_name(dt)
     except Exception:
         pass
     return {
