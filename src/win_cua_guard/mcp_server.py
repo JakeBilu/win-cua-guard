@@ -110,31 +110,94 @@ def focus_window(title_pattern: str | None = None, hwnd: int | None = None) -> s
 
 
 @mcp.tool()
+def preflight_send_guard(
+    attachments: list[str] | None = None,
+    preview_text: str = "",
+    expected_count: int = 1,
+    modal_title: str = "",
+    modal_body: str = "",
+    modal_buttons: list[str] | None = None,
+    idempotency_key: str | None = None,
+    idempotency_window: float = 15.0,
+    idempotency_state: str | None = None,
+    require_existing: bool = False,
+) -> str:
+    """Fail-closed preflight check for modal safety, single-attachment invariants, and send idempotency."""
+    ns = SimpleNamespace(
+        attachment=list(attachments or []),
+        preview_text=preview_text,
+        expected_count=expected_count,
+        require_existing=require_existing,
+        check_attachments=attachments is not None,
+        modal_title=modal_title,
+        modal_body=modal_body,
+        modal_button=list(modal_buttons or []),
+        idempotency_key=idempotency_key,
+        idempotency_window=idempotency_window,
+        idempotency_state=idempotency_state,
+    )
+    return _run_guarded(cli.cmd_preflight_send, ns, cli.DPI_MODE, _get_policy())
+
+
+@mcp.tool()
 def guarded_click(
     x: int,
     y: int,
     button: str = "left",
     clicks: int = 1,
     dry_run: bool = False,
+    idempotency_key: str | None = None,
+    idempotency_window: float = 15.0,
+    idempotency_state: str | None = None,
 ) -> str:
-    """Click at virtual-screen coordinates after verifying target HWND and desktop safety."""
+    """Click at virtual-screen coordinates after verifying target HWND, desktop, and idempotency."""
     ns = SimpleNamespace(
-        x=x, y=y, button=button, clicks=clicks, move_duration=0.08, dry_run=dry_run
+        x=x,
+        y=y,
+        button=button,
+        clicks=clicks,
+        move_duration=0.08,
+        dry_run=dry_run,
+        idempotency_key=idempotency_key,
+        idempotency_window=idempotency_window,
+        idempotency_state=idempotency_state,
     )
     return _run_guarded(cli.cmd_click, ns, cli.DPI_MODE, _get_policy())
 
 
 @mcp.tool()
-def guarded_type_text(text: str, interval: float = 0.01) -> str:
-    """Type Unicode text via Win32 SendInput after checking foreground window and text safety."""
-    ns = SimpleNamespace(text=text, interval=interval)
+def guarded_type_text(
+    text: str,
+    interval: float = 0.01,
+    idempotency_key: str | None = None,
+    idempotency_window: float = 15.0,
+    idempotency_state: str | None = None,
+) -> str:
+    """Type Unicode text via Win32 SendInput after checking foreground window, text, and idempotency."""
+    ns = SimpleNamespace(
+        text=text,
+        interval=interval,
+        idempotency_key=idempotency_key,
+        idempotency_window=idempotency_window,
+        idempotency_state=idempotency_state,
+    )
     return _run_guarded(cli.cmd_type_text, ns, cli.DPI_MODE, _get_policy())
 
 
 @mcp.tool()
-def guarded_hotkey(keys: str) -> str:
-    """Press a key combination (e.g. 'ctrl,s') after safety checks."""
-    ns = SimpleNamespace(keys=keys)
+def guarded_hotkey(
+    keys: str,
+    idempotency_key: str | None = None,
+    idempotency_window: float = 15.0,
+    idempotency_state: str | None = None,
+) -> str:
+    """Press a key combination (e.g. 'ctrl,s') after safety and idempotency checks."""
+    ns = SimpleNamespace(
+        keys=keys,
+        idempotency_key=idempotency_key,
+        idempotency_window=idempotency_window,
+        idempotency_state=idempotency_state,
+    )
     return _run_guarded(cli.cmd_hotkey, ns, cli.DPI_MODE, _get_policy())
 
 

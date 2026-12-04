@@ -1,4 +1,4 @@
-"""Fail-closed safety guardrails and YAML/JSON blocklist loader for win-cua-guard."""
+"""Fail-closed safety guardrails, modal-dialog policy, and YAML/JSON blocklist loader."""
 
 from __future__ import annotations
 
@@ -17,6 +17,12 @@ BASELINE_BLOCKED_PATTERNS: tuple[str, ...] = (
 
 BASELINE_UPLOAD_DIALOG_PATTERN = (
     r"(?i)^(open|file upload|choose file( to upload)?|select file|打开|选择要上[传载]的文件)$"
+)
+
+BASELINE_MODAL_DIALOG_PATTERNS: tuple[str, ...] = (
+    r"(?i)(user\s+account\s+control|windows\s+security|credential\s+manager|run\s+as\s+administrator)",
+    r"(?i)(permanently\s+delete|delete\s+permanently|empty\s+recycle\s+bin|format\s+(?:drive|disk)|factory\s+reset)",
+    r"(?i)(confirm\s+payment|authorize\s+(?:payment|transfer)|wire\s+transfer|place\s+order|send\s+to\s+all)",
 )
 
 
@@ -83,14 +89,64 @@ def _load_structured_file(path: Path) -> dict[str, Any]:
 
 
 @dataclass(slots=True)
+class ModalDialogPolicy:
+    """Fail-closed policy blocking destructive, privilege, and financial confirmation modals."""
+
+    extra_modal_patterns: list[str] = field(default_factory=list)
+    _compiled_modal_patterns: list[re.Pattern[str]] = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        combined = list(BASELINE_MODAL_DIALOG_PATTERNS) + [
+            p for p in self.extra_modal_patterns if p and p not in BASELINE_MODAL_DIALOG_PATTERNS
+        ]
+        self._compiled_modal_patterns = [re.compile(p) for p in combined]
+
+    def evaluate_modal(
+        self,
+        title: str,
+        body_text: str = "",
+        buttons: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Classify a modal dialog without raising; returns {'safe': bool, 'matched': ...}."""
+        parts = [title or "", body_text or "", " ".join(buttons or [])]
+        surface = " | ".join(p.strip() for p in parts if p and p.strip())
+        for rx in self._compiled_modal_patterns:
+            match = rx.search(surface)
+            if match:
+                return {
+                    "safe": False,
+                    "matched_text": match.group(0),
+                    "pattern": rx.pattern,
+                }
+        return {"safe": True, "matched_text": None, "pattern": None}
+
+    def assert_modal_safe(
+        self,
+        title: str,
+        body_text: str = "",
+        buttons: list[str] | None = None,
+        context: str = "modal_dialog",
+    ) -> None:
+        """Fail closed if modal dialog title, body text, or button labels match a risky pattern."""
+        verdict = self.evaluate_modal(title=title, body_text=body_text, buttons=buttons)
+        if not verdict["safe"]:
+            raise SafetyBlockedError(
+                f"Blocked by modal safety policy ({context} matched {verdict['matched_text']!r}): "
+                f"title={title!r}"
+            )
+
+
+@dataclass(slots=True)
 class GuardPolicy:
-    """Fail-closed policy checking text targets, HWNDs, upload dialogs, and Win32 desktops."""
+    """Fail-closed policy checking text targets, HWNDs, upload/modal dialogs, and Win32 desktops."""
 
     extra_patterns: list[str] = field(default_factory=list)
+    extra_modal_patterns: list[str] = field(default_factory=list)
     upload_dialog_pattern: str = BASELINE_UPLOAD_DIALOG_PATTERN
     require_default_desktop: bool = True
     _compiled_patterns: list[re.Pattern[str]] = field(init=False, repr=False)
     _upload_rx: re.Pattern[str] = field(init=False, repr=False)
+    _modal_policy: ModalDialogPolicy = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         all_patterns = list(BASELINE_BLOCKED_PATTERNS) + [
@@ -98,6 +154,7 @@ class GuardPolicy:
         ]
         self._compiled_patterns = [re.compile(p) for p in all_patterns]
         self._upload_rx = re.compile(self.upload_dialog_pattern)
+        self._modal_policy = ModalDialogPolicy(extra_modal_patterns=list(self.extra_modal_patterns))
 
     def assert_text_safe(self, label: str, value: str | None) -> None:
         """Fail closed if string matches any baseline or user-configured block pattern."""
@@ -108,6 +165,23 @@ class GuardPolicy:
                 raise SafetyBlockedError(
                     f"Blocked by safety policy ({label} matched guard pattern): {value!r}"
                 )
+
+    def assert_modal_dialog_safe(
+        self,
+        title: str,
+        body_text: str = "",
+        buttons: list[str] | None = None,
+        context: str = "modal_dialog",
+    ) -> None:
+        """Fail closed if a modal/confirmation dialog is destructive, privileged, or financial."""
+        self.assert_text_safe(f"{context}.title", title)
+        self.assert_text_safe(f"{context}.body", body_text)
+        self._modal_policy.assert_modal_safe(
+            title=title,
+            body_text=body_text,
+            buttons=buttons,
+            context=context,
+        )
 
     def assert_desktop_safe(self, desktop_env: dict[str, Any]) -> None:
         """Fail closed when invoked inside an isolated non-Default Win32 desktop."""
@@ -126,16 +200,18 @@ class GuardPolicy:
             )
 
     def assert_window_info_safe(self, info: dict[str, Any], context: str) -> None:
-        """Fail closed if window title, executable, or #32770 upload dialog is guarded."""
+        """Fail closed if window title, executable, #32770 upload, or risky modal is guarded."""
         title = str(info.get("title") or "")
         exe = str(info.get("exe") or "")
         class_name = str(info.get("class_name") or "")
+        body_text = str(info.get("body_text") or "")
         self.assert_text_safe(f"{context}.title", title)
         self.assert_text_safe(f"{context}.exe", exe)
         if class_name == "#32770" and self._upload_rx.match(title.strip()):
             raise SafetyBlockedError(
                 f"Blocked by safety policy ({context} is an OS file chooser dialog): {title!r}"
             )
+        self._modal_policy.assert_modal_safe(title=title, body_text=body_text, context=context)
 
 
 def load_blocklist_config(path: str | Path | None = None) -> GuardPolicy:
@@ -158,10 +234,12 @@ def load_blocklist_config(path: str | Path | None = None) -> GuardPolicy:
 
     raw = _load_structured_file(resolved)
     extra = [str(p) for p in raw.get("blocked_patterns", []) if str(p).strip()]
+    extra_modals = [str(p) for p in raw.get("blocked_modal_patterns", []) if str(p).strip()]
     upload_pat = str(raw.get("upload_dialog_pattern") or BASELINE_UPLOAD_DIALOG_PATTERN)
     req_default = bool(raw.get("require_default_desktop", True))
     return GuardPolicy(
         extra_patterns=extra,
+        extra_modal_patterns=extra_modals,
         upload_dialog_pattern=upload_pat,
         require_default_desktop=req_default,
     )

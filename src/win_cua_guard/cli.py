@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .idempotency import ActionIdempotencyGuard, SingleAttachmentGuard
 from .policy import GuardPolicy, SafetyBlockedError, load_blocklist_config
 
 
@@ -512,8 +513,70 @@ $out | ConvertTo-Json -Depth 4 -Compress
     return {"ok": True, "count": len(items), "elements": items}
 
 
+_PROCESS_IDEMPOTENCY_GUARD = ActionIdempotencyGuard(cooldown_seconds=15.0)
+
+
+def reset_process_idempotency_guard() -> None:
+    """Reset the in-memory process idempotency guard (primarily for tests)."""
+    _PROCESS_IDEMPOTENCY_GUARD._records.clear()
+
+
+def _enforce_optional_idempotency(
+    args: argparse.Namespace, action_type: str
+) -> dict[str, Any] | None:
+    key = getattr(args, "idempotency_key", None)
+    if not key:
+        return None
+    window = float(getattr(args, "idempotency_window", 15.0) or 15.0)
+    state_file = getattr(args, "idempotency_state", None)
+    if state_file:
+        guard = ActionIdempotencyGuard(cooldown_seconds=window, state_file=state_file)
+        receipt = guard.check_and_record(key, metadata={"action": action_type})
+    else:
+        receipt = _PROCESS_IDEMPOTENCY_GUARD.check_and_record(
+            key, cooldown_seconds=window, metadata={"action": action_type}
+        )
+    return receipt.to_dict()
+
+
+def cmd_preflight_send(
+    args: argparse.Namespace, _: str, policy: GuardPolicy
+) -> dict[str, Any]:
+    """Fail-closed preflight guard for modal safety, attachment count, and send idempotency."""
+    modal_title = getattr(args, "modal_title", "") or ""
+    modal_body = getattr(args, "modal_body", "") or ""
+    modal_buttons = list(getattr(args, "modal_button", None) or [])
+    if modal_title or modal_body or modal_buttons:
+        policy.assert_modal_dialog_safe(
+            title=modal_title,
+            body_text=modal_body,
+            buttons=modal_buttons or None,
+            context="preflight_send.modal",
+        )
+
+    attachments = list(getattr(args, "attachment", None) or [])
+    preview_text = getattr(args, "preview_text", "") or ""
+    attachment_report: dict[str, Any] | None = None
+    if attachments or preview_text or getattr(args, "check_attachments", False):
+        expected = int(getattr(args, "expected_count", 1) or 1)
+        require_existing = bool(getattr(args, "require_existing", False))
+        attachment_report = SingleAttachmentGuard(
+            expected_count=expected,
+            require_existing_files=require_existing,
+        ).assert_safe(attachments, preview_text=preview_text)
+
+    idempotency_receipt = _enforce_optional_idempotency(args, "preflight_send")
+    return {
+        "ok": True,
+        "modal_safe": True,
+        "attachment_check": attachment_report,
+        "idempotency": idempotency_receipt,
+    }
+
+
 def cmd_click(args: argparse.Namespace, _: str, policy: GuardPolicy) -> dict[str, Any]:
     _assert_input_safe(policy, points=[(args.x, args.y)])
+    idem = _enforce_optional_idempotency(args, "click")
     if args.dry_run:
         return {
             "ok": True,
@@ -522,6 +585,7 @@ def cmd_click(args: argparse.Namespace, _: str, policy: GuardPolicy) -> dict[str
             "y": args.y,
             "button": args.button,
             "clicks": args.clicks,
+            "idempotency": idem,
         }
     pyautogui, _, _, _, _, _ = _win32()
     pyautogui.moveTo(args.x, args.y, duration=args.move_duration)
@@ -532,6 +596,7 @@ def cmd_click(args: argparse.Namespace, _: str, policy: GuardPolicy) -> dict[str
         "y": args.y,
         "button": args.button,
         "clicks": args.clicks,
+        "idempotency": idem,
     }
 
 
@@ -565,15 +630,17 @@ def cmd_hotkey(args: argparse.Namespace, _: str, policy: GuardPolicy) -> dict[st
     if not keys:
         raise ValueError("No keys specified for hotkey.")
     _assert_input_safe(policy, text_args=[("hotkey", " ".join(keys))])
+    idem = _enforce_optional_idempotency(args, "hotkey")
     pyautogui, _, _, _, _, _ = _win32()
     pyautogui.hotkey(*keys)
-    return {"ok": True, "keys": keys}
+    return {"ok": True, "keys": keys, "idempotency": idem}
 
 
 def cmd_type_text(args: argparse.Namespace, _: str, policy: GuardPolicy) -> dict[str, Any]:
     _assert_input_safe(policy, text_args=[("type_text", args.text)])
+    idem = _enforce_optional_idempotency(args, "type_text")
     _send_unicode_text(args.text, interval=args.interval)
-    return {"ok": True, "chars": len(args.text)}
+    return {"ok": True, "chars": len(args.text), "idempotency": idem}
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -627,6 +694,9 @@ def build_parser() -> argparse.ArgumentParser:
     pc.add_argument("--clicks", type=int, default=1)
     pc.add_argument("--move-duration", type=float, default=0.08)
     pc.add_argument("--dry-run", action="store_true")
+    pc.add_argument("--idempotency-key", default=None)
+    pc.add_argument("--idempotency-window", type=float, default=15.0)
+    pc.add_argument("--idempotency-state", default=None)
 
     pd = sub.add_parser("drag", parents=[common], help="Drag from (x1, y1) to (x2, y2)")
     pd.add_argument("--x1", type=int, required=True)
@@ -643,10 +713,33 @@ def build_parser() -> argparse.ArgumentParser:
 
     ph = sub.add_parser("hotkey", parents=[common], help="Press hotkey combo (comma/plus separated)")
     ph.add_argument("--keys", required=True)
+    ph.add_argument("--idempotency-key", default=None)
+    ph.add_argument("--idempotency-window", type=float, default=15.0)
+    ph.add_argument("--idempotency-state", default=None)
 
     pt = sub.add_parser("type-text", parents=[common], help="Type Unicode text via SendInput")
     pt.add_argument("--text", required=True)
     pt.add_argument("--interval", type=float, default=0.01)
+    pt.add_argument("--idempotency-key", default=None)
+    pt.add_argument("--idempotency-window", type=float, default=15.0)
+    pt.add_argument("--idempotency-state", default=None)
+
+    ppf = sub.add_parser(
+        "preflight-send",
+        parents=[common],
+        help="Validate single-attachment invariants, modal safety, and send idempotency",
+    )
+    ppf.add_argument("--attachment", action="append", default=[], help="Staged attachment path (repeatable)")
+    ppf.add_argument("--preview-text", default="", help="Visible UI attachment preview/button text")
+    ppf.add_argument("--expected-count", type=int, default=1)
+    ppf.add_argument("--require-existing", action="store_true")
+    ppf.add_argument("--check-attachments", action="store_true")
+    ppf.add_argument("--modal-title", default="")
+    ppf.add_argument("--modal-body", default="")
+    ppf.add_argument("--modal-button", action="append", default=[])
+    ppf.add_argument("--idempotency-key", default=None)
+    ppf.add_argument("--idempotency-window", type=float, default=15.0)
+    ppf.add_argument("--idempotency-state", default=None)
 
     return p
 
@@ -665,6 +758,7 @@ def main(argv: list[str] | None = None) -> int:
         "scroll": cmd_scroll,
         "hotkey": cmd_hotkey,
         "type-text": cmd_type_text,
+        "preflight-send": cmd_preflight_send,
     }
     try:
         policy = load_blocklist_config(getattr(args, "blocklist", None))
